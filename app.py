@@ -1,1086 +1,1062 @@
-"""
-NNC News Bot - WhatsApp Business API
-Built with Flask + SQLAlchemy + Gemini AI
-Deploy on Render.com
-"""
+# app.py - NNC News WhatsApp Bot
+# Company: AYZAD Private Limited
 
-import os
-import json
-import sqlite3
-import hashlib
-import secrets
+from flask import Flask, request, jsonify, render_template_string, redirect, url_for, session, flash
 import requests
+import os
+import sqlite3
 from datetime import datetime, timedelta
-from functools import wraps
-import random
-from io import BytesIO
-import base64
-import logging
-
-from flask import Flask, request, jsonify, session, render_template_string
-from flask_sqlalchemy import SQLAlchemy
-from werkzeug.security import generate_password_hash, check_password_hash
+import json
+import hashlib
 import google.generativeai as genai
-
-# ============================================================================
-# CONFIGURATION
-# ============================================================================
+from werkzeug.utils import secure_filename
+import base64
+from functools import wraps
 
 app = Flask(__name__)
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///nnc_news_bot.db'
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'dev-secret-key-change-in-prod')
-app.config['SESSION_COOKIE_SECURE'] = True
-app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.secret_key = os.environ.get('SECRET_KEY', 'your-secret-key-change-in-production')
+app.config['UPLOAD_FOLDER'] = 'uploads'
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
 
-db = SQLAlchemy(app)
+# Environment Variables
+WHATSAPP_TOKEN = os.environ.get('WHATSAPP_TOKEN')
+WHATSAPP_PHONE_ID = os.environ.get('WHATSAPP_PHONE_ID')
+VERIFY_TOKEN = os.environ.get('VERIFY_TOKEN', 'your_verify_token')
+ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', 'admin123')
+MASTER_CODE = os.environ.get('MASTER_CODE', 'MASTER2026')
+GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY')
 
-# Logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+# Configure Gemini AI
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
+    model = genai.GenerativeModel('gemini-pro')
 
-# WhatsApp Config
-WHATSAPP_VERIFY_TOKEN = os.getenv('WHATSAPP_VERIFY_TOKEN', 'your_verify_token')
-WHATSAPP_PHONE_NUMBER_ID = os.getenv('WHATSAPP_PHONE_NUMBER_ID', 'your_phone_id')
-WHATSAPP_API_URL = f"https://graph.instagram.com/v18.0/{WHATSAPP_PHONE_NUMBER_ID}/messages"
-WHATSAPP_BUSINESS_ACCOUNT_ID = os.getenv('WHATSAPP_BUSINESS_ACCOUNT_ID', 'your_account_id')
-WHATSAPP_ACCESS_TOKEN = os.getenv('WHATSAPP_ACCESS_TOKEN', 'your_access_token')
+# Create uploads folder
+os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
-ADMIN_PASSWORD_HASH = generate_password_hash(os.getenv('ADMIN_PASSWORD', 'admin123'))
-
-# ============================================================================
-# DATABASE MODELS
-# ============================================================================
-
-class User(db.Model):
-    __tablename__ = 'users'
-    id = db.Column(db.Integer, primary_key=True)
-    phone_number = db.Column(db.String(20), unique=True, nullable=False)
-    name = db.Column(db.String(100))
-    city = db.Column(db.String(100))
-    assigned_name = db.Column(db.String(100))  # Random assigned name
-    assigned_name_date = db.Column(db.DateTime)
-    current_menu = db.Column(db.String(50), default='welcome')  # Menu state
-    donation_step = db.Column(db.Integer, default=0)
-    complaint_step = db.Column(db.Integer, default=0)
-    last_message_time = db.Column(db.DateTime, default=datetime.utcnow)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    is_employee = db.Column(db.Boolean, default=False)
-    temp_data = db.Column(db.JSON, default={})  # Store temp info (name, city, etc.)
-
-class Complaint(db.Model):
-    __tablename__ = 'complaints'
-    id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey('users.id'))
-    phone_number = db.Column(db.String(20))
-    message = db.Column(db.Text)
-    media_url = db.Column(db.String(500))
-    category = db.Column(db.String(100))
-    status = db.Column(db.String(50), default='pending')
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-
-class Message(db.Model):
-    __tablename__ = 'messages'
-    id = db.Column(db.Integer, primary_key=True)
-    sender_phone = db.Column(db.String(20))
-    receiver_phone = db.Column(db.String(20))
-    content = db.Column(db.Text)
-    message_type = db.Column(db.String(50))  # text, image, etc
-    is_admin = db.Column(db.Boolean, default=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-
-class MessageTemplate(db.Model):
-    __tablename__ = 'message_templates'
-    id = db.Column(db.Integer, primary_key=True)
-    key = db.Column(db.String(100), unique=True)
-    content = db.Column(db.Text)
-    image_url = db.Column(db.String(500))
-    type = db.Column(db.String(20), default='text')
-
-class Employee(db.Model):
-    __tablename__ = 'employees'
-    id = db.Column(db.Integer, primary_key=True)
-    phone_number = db.Column(db.String(20), unique=True)
-    name = db.Column(db.String(100))
-    added_at = db.Column(db.DateTime, default=datetime.utcnow)
-
-class LiveChat(db.Model):
-    __tablename__ = 'live_chats'
-    id = db.Column(db.Integer, primary_key=True)
-    user_phone = db.Column(db.String(20))
-    employee_phone = db.Column(db.String(20))
-    is_active = db.Column(db.Boolean, default=True)
-    started_at = db.Column(db.DateTime, default=datetime.utcnow)
-    ended_at = db.Column(db.DateTime)
-
-class BotConfig(db.Model):
-    __tablename__ = 'bot_config'
-    id = db.Column(db.Integer, primary_key=True)
-    key = db.Column(db.String(100), unique=True)
-    value = db.Column(db.Text)
-
-# ============================================================================
-# DEFAULT MESSAGE TEMPLATES
-# ============================================================================
-
-DEFAULT_MESSAGES = {
-    'welcome': '''🎉 **NNC News - AYZAD Private Limited** 🎉
-
-NNC News में आपका स्वागत है! 
-
-कृपया नीचे नंबर दबाएं:
-
-1️⃣ डोनेशन दें
-2️⃣ न्यूज़/शिकायत भेजें
-3️⃣ नुमाइंदे से बात करें
-4️⃣ अपडेट्स
-5️⃣ सब्सक्राइब करें
-6️⃣ अन्य सवाल
-
----
-NNC News - AYZAD Private Limited''',
-    
-    'donation_name': 'कृपया अपना नाम बताएं:',
-    'donation_city': 'अपना शहर बताएं:',
-    'donation_phone': 'अपना फोन नंबर बताएं:',
-    
-    'donation_pak': '''🇵🇰 **PAKISTAN BANK DETAILS** 🇵🇰
-
-आप QR CODE से पेमेंट कर सकते हैं:
-
-Bank: HBL/Habib Bank Limited
-Account: NNC News Foundation
-IBAN: PK36 HBLC 0123 4567 8910
-
-📱 Easypaisa/JazzCash: +92-300-XXXXXXX
-
----
-✅ US Bank Details के लिए: **3** दबाएं
-US Banḱ Details के लिए: Press **3**
-
----
-NNC News - AYZAD Private Limited''',
-
-    'donation_us': '''🇺🇸 **US BANK DETAILS** 🇺🇸
-
-Bank: Chase / Bank of America
-Account: NNC News USA Foundation
-Routing: 021000021
-Account: 123456789
-
-📱 PayPal: donate@nncnews.us
-
----
-✅ डोनेशन के लिए धन्यवाद!
-Thank you for your donation!
-
----
-NNC News - AYZAD Private Limited''',
-
-    'complaint_enter': 'कृपया अपनी शिकायत या न्यूज़ बताएं (टेक्स्ट या फोटो दोनों भेज सकते हैं):',
-    'complaint_category': '''किस वजह से शिकायत है?
-
-1️⃣ भ्रष्टाचार
-2️⃣ विकास संबंधी
-3️⃣ स्वास्थ्य सेवा
-4️⃣ शिक्षा
-5️⃣ अन्य
-
-नंबर दबाएं:''',
-    
-    'complaint_thanks': 'धन्यवाद आपकी शिकायत भेजने के लिए! हम जल्दी देखेंगे।\n\nNNC News - AYZAD Private Limited',
-    
-    'representative': 'कृपया कुछ पल प्रतीक्षा करें...\nनुमाइंदा जल्दी आएगा। 🕐',
-    
-    'session_expired': 'आपका सेशन 24 घंटे बाद खत्म हो गया। कृपया फिर से मैसेज करें।\n\nNNC News - AYZAD Private Limited',
-}
-
-# ============================================================================
-# UTILITY FUNCTIONS
-# ============================================================================
-
+# Database setup
 def init_db():
-    """Initialize database and create default templates"""
-    with app.app_context():
-        db.create_all()
-        for key, content in DEFAULT_MESSAGES.items():
-            if not MessageTemplate.query.filter_by(key=key).first():
-                template = MessageTemplate(key=key, content=content)
-                db.session.add(template)
-        
-        # Default config
-        if not BotConfig.query.filter_by(key='gemini_api_key').first():
-            config = BotConfig(key='gemini_api_key', value='')
-            db.session.add(config)
-        
-        if not BotConfig.query.filter_by(key='gemini_enabled').first():
-            config = BotConfig(key='gemini_enabled', value='false')
-            db.session.add(config)
-            
-        db.session.commit()
-        logger.info("✅ Database initialized")
-
-def get_template(key):
-    """Get message template from DB"""
-    template = MessageTemplate.query.filter_by(key=key).first()
-    return template.content if template else DEFAULT_MESSAGES.get(key, '')
-
-def send_whatsapp_message(recipient_phone, message_text, media_url=None, media_type='image'):
-    """Send message via WhatsApp API"""
-    headers = {
-        'Authorization': f'Bearer {WHATSAPP_ACCESS_TOKEN}',
-        'Content-Type': 'application/json'
-    }
+    conn = sqlite3.connect('nncbot.db')
+    c = conn.cursor()
     
-    payload = {
-        'messaging_product': 'whatsapp',
-        'to': recipient_phone,
-        'type': 'text' if not media_url else media_type,
-    }
+    # Users table
+    c.execute('''CREATE TABLE IF NOT EXISTS users
+                 (phone TEXT PRIMARY KEY, name TEXT, city TEXT, 
+                  current_step TEXT, last_message_time TEXT, created_at TEXT)''')
     
-    if media_url:
-        payload['image'] = {'link': media_url}
-    else:
-        payload['text'] = {'preview_url': True, 'body': message_text}
+    # News/Complaints table
+    c.execute('''CREATE TABLE IF NOT EXISTS news_complaints
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, 
+                  description TEXT, category TEXT, media_url TEXT, 
+                  created_at TEXT)''')
     
-    try:
-        response = requests.post(
-            WHATSAPP_API_URL,
-            headers=headers,
-            json=payload,
-            timeout=10
-        )
-        logger.info(f"WhatsApp API Response: {response.status_code}")
-        return response.status_code == 200
-    except Exception as e:
-        logger.error(f"❌ WhatsApp send error: {e}")
-        return False
+    # Employees table
+    c.execute('''CREATE TABLE IF NOT EXISTS employees
+                 (phone TEXT PRIMARY KEY, name TEXT, added_at TEXT)''')
+    
+    # Messages table
+    c.execute('''CREATE TABLE IF NOT EXISTS custom_messages
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, step TEXT UNIQUE, 
+                  message TEXT, media_path TEXT, media_type TEXT)''')
+    
+    # Bank details table
+    c.execute('''CREATE TABLE IF NOT EXISTS bank_details
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, country TEXT, 
+                  details TEXT, qr_path TEXT)''')
+    
+    # Bulk messaging history
+    c.execute('''CREATE TABLE IF NOT EXISTS bulk_history
+                 (phone TEXT, sent_at TEXT, 
+                  PRIMARY KEY (phone, sent_at))''')
+    
+    # Donation data
+    c.execute('''CREATE TABLE IF NOT EXISTS donations
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, 
+                  name TEXT, city TEXT, user_phone TEXT, created_at TEXT)''')
+    
+    # Insert default messages
+    default_messages = [
+        ('welcome', '''Welcome to NNC News! Please press a number:
 
-def get_or_create_user(phone_number):
-    """Get or create user"""
-    user = User.query.filter_by(phone_number=phone_number).first()
-    if not user:
-        user = User(phone_number=phone_number)
-        db.session.add(user)
-        db.session.commit()
-    return user
+1. Donate
+2. Send News/Complaint
+3. Talk to Representative
+4. Updates
+5. Subscribe
+6. Other
 
-def assign_random_name(user):
-    """Assign random name to user (changes every 30 days)"""
-    names_list = [
-        'अहमद', 'सारा', 'फातिमा', 'अली', 'आयशा', 'हसन', 'मरियम',
-        'राज', 'प्रिया', 'रोहित', 'निशा', 'अंकुर', 'दीक्षा', 'विजय',
-        'शिल्पा', 'नवाज', 'आमिर', 'संजना', 'अनिल', 'रीना'
+*NNC News - AYZAD Private Limited*''', None, None),
+        ('donate_name', 'Please enter your name:\n\n*NNC News - AYZAD Private Limited*', None, None),
+        ('donate_city', 'Please enter your city:\n\n*NNC News - AYZAD Private Limited*', None, None),
+        ('donate_phone', 'Please enter your phone number:\n\n*NNC News - AYZAD Private Limited*', None, None),
+        ('news_description', 'Please describe your complaint or news (you can also send media):\n\n*NNC News - AYZAD Private Limited*', None, None),
+        ('news_category', 'What is the category of your news/complaint?\n\n*NNC News - AYZAD Private Limited*', None, None),
+        ('news_thank', 'Thank you! We will review it shortly.\n\n*NNC News - AYZAD Private Limited*', None, None),
+        ('rep_employee', 'A representative will contact you shortly.\n\n*NNC News - AYZAD Private Limited*', None, None),
+        ('session_expired', 'Session expired. Please send a message to start again.\n\n*NNC News - AYZAD Private Limited*', None, None),
     ]
     
-    now = datetime.utcnow()
-    if (user.assigned_name and user.assigned_name_date and 
-        (now - user.assigned_name_date).days < 30):
-        return user.assigned_name
+    for step, msg, media, mtype in default_messages:
+        c.execute('INSERT OR IGNORE INTO custom_messages (step, message, media_path, media_type) VALUES (?, ?, ?, ?)',
+                  (step, msg, media, mtype))
     
-    user.assigned_name = random.choice(names_list)
-    user.assigned_name_date = now
-    db.session.commit()
-    return user.assigned_name
+    conn.commit()
+    conn.close()
 
-def check_session_expired(user):
-    """Check if user session is expired (24 hours)"""
-    if (datetime.utcnow() - user.last_message_time).total_seconds() > 86400:
-        return True
-    return False
+init_db()
 
-def get_gemini_response(user_message, user_name):
-    """Get response from Gemini AI"""
-    config = BotConfig.query.filter_by(key='gemini_api_key').first()
-    enabled = BotConfig.query.filter_by(key='gemini_enabled').first()
-    
-    if not enabled or enabled.value != 'true' or not config or not config.value:
-        return None
-    
-    try:
-        genai.configure(api_key=config.value)
-        model = genai.GenerativeModel('gemini-pro')
-        
-        prompt = f"""You are a helpful customer representative for NNC News (AYZAD Private Limited).
-Your name is: {user_name}
-Respond in Urdu/Hindi mix, keeping responses short (2-3 lines max).
-Be professional and helpful.
-
-User message: {user_message}
-
-Always end with: "NNC News - AYZAD Private Limited"
-"""
-        
-        response = model.generate_content(prompt)
-        return response.text
-    except Exception as e:
-        logger.error(f"Gemini error: {e}")
-        return None
-
-# ============================================================================
-# WEBHOOK HANDLER
-# ============================================================================
-
-@app.route('/webhook', methods=['GET', 'POST'])
-def webhook():
-    """WhatsApp Webhook"""
-    
-    if request.method == 'GET':
-        # Verification
-        verify_token = request.args.get('hub.verify_token')
-        challenge = request.args.get('hub.challenge')
-        
-        if verify_token == WHATSAPP_VERIFY_TOKEN:
-            logger.info("✅ Webhook verified")
-            return challenge
-        return 'Unauthorized', 401
-    
-    # Handle incoming messages
-    try:
-        data = request.get_json()
-        
-        # Check if it's a message
-        if data.get('entry') and data['entry'][0].get('changes'):
-            for change in data['entry'][0]['changes']:
-                if change['field'] == 'messages':
-                    messages = change['value'].get('messages', [])
-                    
-                    for msg in messages:
-                        handle_incoming_message(msg, data)
-        
-        return jsonify({'status': 'ok'}), 200
-    
-    except Exception as e:
-        logger.error(f"Webhook error: {e}")
-        return jsonify({'error': str(e)}), 500
-
-def handle_incoming_message(msg, data):
-    """Process incoming message"""
-    
-    phone_number = msg['from']
-    message_id = msg['id']
-    timestamp = datetime.fromtimestamp(int(msg['timestamp']))
-    
-    # Get message content
-    message_text = ''
-    media_url = None
-    
-    if msg['type'] == 'text':
-        message_text = msg['text']['body'].strip()
-    elif msg['type'] == 'image':
-        image_data = msg.get('image', {})
-        media_url = image_data.get('link')
-        message_text = image_data.get('caption', '[Image]')
-    elif msg['type'] == 'document':
-        doc_data = msg.get('document', {})
-        media_url = doc_data.get('link')
-        message_text = f"[Document: {doc_data.get('filename', 'file')}]"
-    
-    # Get or create user
-    user = get_or_create_user(phone_number)
-    user.last_message_time = timestamp
-    db.session.commit()
-    
-    # Check session
-    if check_session_expired(user):
-        send_whatsapp_message(phone_number, get_template('session_expired'))
-        user.current_menu = 'welcome'
-        db.session.commit()
-        return
-    
-    # Save message
-    incoming_msg = Message(
-        sender_phone=phone_number,
-        receiver_phone=WHATSAPP_PHONE_NUMBER_ID,
-        content=message_text,
-        message_type=msg['type']
-    )
-    db.session.add(incoming_msg)
-    db.session.commit()
-    
-    # Route to handler
-    route_message(user, message_text, media_url, msg['type'])
-
-def route_message(user, message_text, media_url, msg_type):
-    """Route message to appropriate handler"""
-    
-    current_menu = user.current_menu or 'welcome'
-    phone = user.phone_number
-    
-    # Main menu
-    if current_menu == 'welcome' or message_text == '0':
-        handle_welcome_menu(user, message_text)
-    
-    # Donation flow
-    elif current_menu == 'donation_awaiting_name':
-        user.temp_data = user.temp_data or {}
-        user.temp_data['name'] = message_text
-        user.current_menu = 'donation_awaiting_city'
-        db.session.commit()
-        send_whatsapp_message(phone, get_template('donation_city'))
-    
-    elif current_menu == 'donation_awaiting_city':
-        user.temp_data = user.temp_data or {}
-        user.temp_data['city'] = message_text
-        user.current_menu = 'donation_awaiting_phone'
-        db.session.commit()
-        send_whatsapp_message(phone, get_template('donation_phone'))
-    
-    elif current_menu == 'donation_awaiting_phone':
-        user.temp_data = user.temp_data or {}
-        user.temp_data['phone'] = message_text
-        user.current_menu = 'donation_show_pak'
-        db.session.commit()
-        send_whatsapp_message(phone, get_template('donation_pak'))
-    
-    elif current_menu == 'donation_show_pak':
-        if message_text == '3':
-            user.current_menu = 'donation_show_us'
-            db.session.commit()
-            send_whatsapp_message(phone, get_template('donation_us'))
-        else:
-            # Back to menu
-            user.current_menu = 'welcome'
-            user.temp_data = {}
-            db.session.commit()
-            handle_welcome_menu(user, '0')
-    
-    elif current_menu == 'donation_show_us':
-        user.current_menu = 'welcome'
-        user.temp_data = {}
-        db.session.commit()
-        handle_welcome_menu(user, '0')
-    
-    # Complaint flow
-    elif current_menu == 'complaint_awaiting_msg':
-        user.temp_data = user.temp_data or {}
-        user.temp_data['message'] = message_text
-        user.temp_data['media_url'] = media_url
-        user.current_menu = 'complaint_awaiting_category'
-        db.session.commit()
-        send_whatsapp_message(phone, get_template('complaint_category'))
-    
-    elif current_menu == 'complaint_awaiting_category':
-        category_map = {
-            '1': 'भ्रष्टाचार',
-            '2': 'विकास संबंधी',
-            '3': 'स्वास्थ्य सेवा',
-            '4': 'शिक्षा',
-            '5': 'अन्य'
-        }
-        
-        category = category_map.get(message_text, 'अन्य')
-        
-        # Save complaint
-        complaint = Complaint(
-            user_id=user.id,
-            phone_number=user.phone_number,
-            message=user.temp_data.get('message', ''),
-            media_url=user.temp_data.get('media_url'),
-            category=category
-        )
-        db.session.add(complaint)
-        db.session.commit()
-        
-        send_whatsapp_message(phone, get_template('complaint_thanks'))
-        
-        user.current_menu = 'welcome'
-        user.temp_data = {}
-        db.session.commit()
-    
-    # Representative
-    elif current_menu == 'representative':
-        handle_representative(user, message_text)
-    
-    else:
-        handle_welcome_menu(user, message_text)
-
-def handle_welcome_menu(user, message_text):
-    """Handle welcome menu selection"""
-    
-    phone = user.phone_number
-    
-    if message_text == '1':
-        # Donation
-        user.current_menu = 'donation_awaiting_name'
-        db.session.commit()
-        send_whatsapp_message(phone, get_template('donation_name'))
-    
-    elif message_text == '2':
-        # Complaint
-        user.current_menu = 'complaint_awaiting_msg'
-        db.session.commit()
-        send_whatsapp_message(phone, get_template('complaint_enter'))
-    
-    elif message_text == '3':
-        # Representative
-        user.current_menu = 'representative'
-        db.session.commit()
-        send_whatsapp_message(phone, get_template('representative'))
-    
-    elif message_text == '4':
-        # Updates
-        send_whatsapp_message(phone, '''📰 **नवीनतम अपडेट्स** 📰
-
-🔔 सभी अपडेट्स के लिए हमारे चैनल को फॉलो करें।
-
-https://example.com/subscribe
-
----
-NNC News - AYZAD Private Limited''')
-        user.current_menu = 'welcome'
-        db.session.commit()
-    
-    elif message_text == '5':
-        # Subscribe
-        send_whatsapp_message(phone, '''📢 **सब्सक्राइब करें** 📢
-
-आप सब्सक्राइब हो गए हैं!
-
-नियमित अपडेट्स के लिए धन्यवाद। 🙏
-
----
-NNC News - AYZAD Private Limited''')
-        user.current_menu = 'welcome'
-        db.session.commit()
-    
-    elif message_text == '6':
-        # Other
-        send_whatsapp_message(phone, '''❓ **अन्य सवाल** ❓
-
-कृपया अपना सवाल लिखें। हम जल्दी जवाब देंगे।''')
-        user.current_menu = 'other_question'
-        db.session.commit()
-    
-    else:
-        # Reset and show welcome
-        user.current_menu = 'welcome'
-        db.session.commit()
-        send_whatsapp_message(phone, get_template('welcome'))
-
-def handle_representative(user, message_text):
-    """Handle representative chat"""
-    
-    phone = user.phone_number
-    
-    # Check if user is employee
-    if user.is_employee:
-        # Just route to admin
-        pass
-    
-    # Get assigned name
-    assigned_name = assign_random_name(user)
-    
-    # Check if there's an active chat
-    active_chat = LiveChat.query.filter_by(user_phone=phone, is_active=True).first()
-    
-    if active_chat:
-        # Forward to employee
-        employee = Employee.query.filter_by(phone_number=active_chat.employee_phone).first()
-        if employee:
-            forward_msg = f"👤 {assigned_name}:\n{message_text}"
-            save_msg = Message(
-                sender_phone=phone,
-                receiver_phone=active_chat.employee_phone,
-                content=forward_msg,
-                is_admin=True
-            )
-            db.session.add(save_msg)
-            db.session.commit()
-    else:
-        # Try Gemini AI
-        gemini_response = get_gemini_response(message_text, assigned_name)
-        
-        if gemini_response:
-            send_whatsapp_message(phone, gemini_response)
-        else:
-            send_whatsapp_message(phone, f'''🤖 {assigned_name} यहां हैं:
-
-मुझे खेद है कि अभी कोई प्रतिनिधि उपलब्ध नहीं है।
-कृपया बाद में कोशिश करें।
-
----
-NNC News - AYZAD Private Limited''')
-
-# ============================================================================
-# ADMIN PANEL
-# ============================================================================
+# Helper functions
+def get_db():
+    conn = sqlite3.connect('nncbot.db')
+    conn.row_factory = sqlite3.Row
+    return conn
 
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if 'admin_logged_in' not in session:
-            return jsonify({'error': 'Unauthorized'}), 401
+        if not session.get('admin_logged_in'):
+            return redirect(url_for('admin_login'))
         return f(*args, **kwargs)
     return decorated_function
 
-@app.route('/admin')
-def admin_login():
-    """Admin login page"""
-    html = '''
-    <!DOCTYPE html>
-    <html lang="hi">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>NNC News Admin Panel</title>
-        <style>
-            * { margin: 0; padding: 0; box-sizing: border-box; }
-            body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); min-height: 100vh; display: flex; align-items: center; justify-content: center; }
-            .login-box { background: white; padding: 40px; border-radius: 10px; box-shadow: 0 10px 40px rgba(0,0,0,0.2); width: 100%; max-width: 400px; }
-            .logo { text-align: center; margin-bottom: 30px; }
-            .logo h1 { color: #333; font-size: 28px; margin-bottom: 5px; }
-            .logo p { color: #666; font-size: 12px; }
-            .form-group { margin-bottom: 20px; }
-            label { display: block; margin-bottom: 8px; color: #333; font-weight: 600; }
-            input { width: 100%; padding: 12px; border: 1px solid #ddd; border-radius: 5px; font-size: 14px; }
-            input:focus { outline: none; border-color: #667eea; box-shadow: 0 0 5px rgba(102, 126, 234, 0.3); }
-            button { width: 100%; padding: 12px; background: #667eea; color: white; border: none; border-radius: 5px; font-weight: 600; cursor: pointer; margin-top: 10px; }
-            button:hover { background: #764ba2; }
-            .error { color: #e74c3c; margin-top: 20px; padding: 10px; background: #fadbd8; border-radius: 5px; display: none; }
-        </style>
-    </head>
-    <body>
-        <div class="login-box">
-            <div class="logo">
-                <h1>🎯 NNC News</h1>
-                <p>AYZAD Private Limited</p>
-                <p style="margin-top: 10px; font-size: 13px;">Admin Control Panel</p>
-            </div>
-            <form id="loginForm">
-                <div class="form-group">
-                    <label>🔑 पासवर्ड:</label>
-                    <input type="password" id="password" placeholder="पासवर्ड दर्ज करें" required>
-                </div>
-                <button type="submit">लॉगिन करें</button>
-                <div class="error" id="error"></div>
-            </form>
-        </div>
-        <script>
-            document.getElementById('loginForm').onsubmit = async (e) => {
-                e.preventDefault();
-                const password = document.getElementById('password').value;
-                
-                const response = await fetch('/admin/login', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ password })
-                });
-                
-                if (response.ok) {
-                    window.location.href = '/admin/dashboard';
-                } else {
-                    document.getElementById('error').style.display = 'block';
-                    document.getElementById('error').textContent = '❌ गलत पासवर्ड!';
-                }
-            };
-        </script>
-    </body>
-    </html>
-    '''
-    return render_template_string(html)
-
-@app.route('/admin/login', methods=['POST'])
-def admin_login_post():
-    """Admin login API"""
-    data = request.get_json()
-    password = data.get('password', '')
-    
-    if check_password_hash(ADMIN_PASSWORD_HASH, password):
-        session['admin_logged_in'] = True
-        return jsonify({'status': 'ok'}), 200
-    
-    return jsonify({'error': 'Invalid password'}), 401
-
-@app.route('/admin/dashboard')
-@login_required
-def admin_dashboard():
-    """Admin dashboard"""
-    
-    stats = {
-        'total_users': User.query.count(),
-        'total_complaints': Complaint.query.count(),
-        'pending_complaints': Complaint.query.filter_by(status='pending').count(),
-        'total_employees': Employee.query.count(),
+def send_whatsapp_message(phone, message, media_url=None, media_type=None):
+    """Send WhatsApp message via API"""
+    url = f"https://graph.facebook.com/v18.0/{WHATSAPP_PHONE_ID}/messages"
+    headers = {
+        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+        "Content-Type": "application/json"
     }
     
-    html = f'''
+    if media_url and media_type:
+        data = {
+            "messaging_product": "whatsapp",
+            "to": phone,
+            "type": media_type,
+            media_type: {
+                "link": media_url,
+                "caption": message
+            }
+        }
+    else:
+        data = {
+            "messaging_product": "whatsapp",
+            "to": phone,
+            "type": "text",
+            "text": {"body": message}
+        }
+    
+    try:
+        response = requests.post(url, headers=headers, json=data)
+        return response.json()
+    except Exception as e:
+        print(f"Error sending message: {e}")
+        return None
+
+def get_custom_message(step):
+    """Get custom message from database"""
+    db = get_db()
+    msg = db.execute('SELECT * FROM custom_messages WHERE step = ?', (step,)).fetchone()
+    db.close()
+    return msg
+
+def update_user_step(phone, step, name=None, city=None):
+    """Update user's current step"""
+    db = get_db()
+    current_time = datetime.now().isoformat()
+    
+    user = db.execute('SELECT * FROM users WHERE phone = ?', (phone,)).fetchone()
+    if user:
+        if name:
+            db.execute('UPDATE users SET current_step = ?, last_message_time = ?, name = ? WHERE phone = ?',
+                      (step, current_time, name, phone))
+        elif city:
+            db.execute('UPDATE users SET current_step = ?, last_message_time = ?, city = ? WHERE phone = ?',
+                      (step, current_time, city, phone))
+        else:
+            db.execute('UPDATE users SET current_step = ?, last_message_time = ? WHERE phone = ?',
+                      (step, current_time, phone))
+    else:
+        db.execute('INSERT INTO users (phone, current_step, last_message_time, created_at, name, city) VALUES (?, ?, ?, ?, ?, ?)',
+                  (phone, step, current_time, current_time, name or '', city or ''))
+    
+    db.commit()
+    db.close()
+
+def check_session_expired(phone):
+    """Check if user session has expired (23 hours)"""
+    db = get_db()
+    user = db.execute('SELECT last_message_time FROM users WHERE phone = ?', (phone,)).fetchone()
+    db.close()
+    
+    if not user or not user['last_message_time']:
+        return False
+    
+    last_time = datetime.fromisoformat(user['last_message_time'])
+    time_diff = datetime.now() - last_time
+    return time_diff > timedelta(hours=23)
+
+def is_employee(phone):
+    """Check if user is an employee"""
+    db = get_db()
+    employee = db.execute('SELECT * FROM employees WHERE phone = ?', (phone,)).fetchone()
+    db.close()
+    return employee is not None
+
+def get_gemini_response(user_message, phone):
+    """Get AI response from Gemini"""
+    if not GEMINI_API_KEY:
+        return "AI service is not configured. Please contact support.\n\n*NNC News - AYZAD Private Limited*"
+    
+    try:
+        prompt = f"""You are a helpful customer service representative for NNC News - AYZAD Private Limited. 
+        Respond to the user's message professionally and helpfully. 
+        Always end your response with "NNC News - AYZAD Private Limited".
+        
+        User message: {user_message}"""
+        
+        response = model.generate_content(prompt)
+        return response.text
+    except Exception as e:
+        print(f"Gemini error: {e}")
+        return "I'm here to help! A representative will contact you soon.\n\n*NNC News - AYZAD Private Limited*"
+
+def handle_message(phone, message, media_url=None):
+    """Main message handling logic"""
+    db = get_db()
+    user = db.execute('SELECT * FROM users WHERE phone = ?', (phone,)).fetchone()
+    
+    # Check session expiration
+    if user and check_session_expired(phone):
+        update_user_step(phone, 'welcome')
+        msg_data = get_custom_message('session_expired')
+        send_whatsapp_message(phone, msg_data['message'])
+        db.close()
+        return
+    
+    current_step = user['current_step'] if user else 'welcome'
+    
+    # Welcome / Main Menu
+    if current_step == 'welcome' or message == '0':
+        update_user_step(phone, 'menu')
+        msg_data = get_custom_message('welcome')
+        send_whatsapp_message(phone, msg_data['message'], msg_data['media_path'], msg_data['media_type'])
+    
+    # Menu selection
+    elif current_step == 'menu':
+        if message == '1':  # Donate
+            update_user_step(phone, 'donate_name')
+            msg_data = get_custom_message('donate_name')
+            send_whatsapp_message(phone, msg_data['message'])
+        
+        elif message == '2':  # Send News/Complaint
+            update_user_step(phone, 'news_description')
+            msg_data = get_custom_message('news_description')
+            send_whatsapp_message(phone, msg_data['message'])
+        
+        elif message == '3':  # Talk to Representative
+            if is_employee(phone):
+                msg_data = get_custom_message('rep_employee')
+                send_whatsapp_message(phone, msg_data['message'])
+                update_user_step(phone, 'rep_chat')
+            else:
+                # Use Gemini AI
+                update_user_step(phone, 'ai_chat')
+                ai_response = get_gemini_response(message, phone)
+                send_whatsapp_message(phone, ai_response)
+        
+        elif message == '4':  # Updates
+            update_user_step(phone, 'updates')
+            updates_msg = get_custom_message('updates')
+            if updates_msg:
+                send_whatsapp_message(phone, updates_msg['message'], updates_msg['media_path'], updates_msg['media_type'])
+            else:
+                send_whatsapp_message(phone, "No updates available at this time.\n\n*NNC News - AYZAD Private Limited*")
+        
+        elif message == '5':  # Subscribe
+            update_user_step(phone, 'subscribed')
+            send_whatsapp_message(phone, "You are now subscribed to NNC News updates!\n\n*NNC News - AYZAD Private Limited*")
+        
+        elif message == '6':  # Other
+            update_user_step(phone, 'other')
+            send_whatsapp_message(phone, "Please describe your query:\n\n*NNC News - AYZAD Private Limited*")
+        
+        else:
+            msg_data = get_custom_message('welcome')
+            send_whatsapp_message(phone, msg_data['message'])
+    
+    # Donation Flow
+    elif current_step == 'donate_name':
+        update_user_step(phone, 'donate_city', name=message)
+        msg_data = get_custom_message('donate_city')
+        send_whatsapp_message(phone, msg_data['message'])
+    
+    elif current_step == 'donate_city':
+        update_user_step(phone, 'donate_phone', city=message)
+        msg_data = get_custom_message('donate_phone')
+        send_whatsapp_message(phone, msg_data['message'])
+    
+    elif current_step == 'donate_phone':
+        # Save donation info
+        user_data = db.execute('SELECT * FROM users WHERE phone = ?', (phone,)).fetchone()
+        db.execute('INSERT INTO donations (phone, name, city, user_phone, created_at) VALUES (?, ?, ?, ?, ?)',
+                  (phone, user_data['name'], user_data['city'], message, datetime.now().isoformat()))
+        db.commit()
+        
+        # Show Pakistani bank details
+        pak_bank = db.execute('SELECT * FROM bank_details WHERE country = ?', ('Pakistan',)).fetchone()
+        if pak_bank:
+            bank_msg = f"{pak_bank['details']}\n\nPress 3 if you need US bank details\nاگر آپ کو امریکی بینک کی تفصیلات چاہیے تو 3 دبائیں\n\n*NNC News - AYZAD Private Limited*"
+            send_whatsapp_message(phone, bank_msg, pak_bank['qr_path'], 'image' if pak_bank['qr_path'] else None)
+        else:
+            send_whatsapp_message(phone, "Bank details not configured. Please contact admin.\n\n*NNC News - AYZAD Private Limited*")
+        
+        update_user_step(phone, 'donate_bank_select')
+    
+    elif current_step == 'donate_bank_select':
+        if message == '3':
+            us_bank = db.execute('SELECT * FROM bank_details WHERE country = ?', ('USA',)).fetchone()
+            if us_bank:
+                send_whatsapp_message(phone, us_bank['details'], us_bank['qr_path'], 'image' if us_bank['qr_path'] else None)
+            else:
+                send_whatsapp_message(phone, "US bank details not available.\n\n*NNC News - AYZAD Private Limited*")
+        
+        send_whatsapp_message(phone, "Thank you for your interest in donating!\n\n*NNC News - AYZAD Private Limited*")
+        update_user_step(phone, 'menu')
+    
+    # News/Complaint Flow
+    elif current_step == 'news_description':
+        # Save description temporarily in user record
+        db.execute('UPDATE users SET city = ? WHERE phone = ?', (message, phone))
+        db.commit()
+        update_user_step(phone, 'news_category')
+        msg_data = get_custom_message('news_category')
+        send_whatsapp_message(phone, msg_data['message'])
+    
+    elif current_step == 'news_category':
+        user_data = db.execute('SELECT * FROM users WHERE phone = ?', (phone,)).fetchone()
+        db.execute('INSERT INTO news_complaints (phone, description, category, media_url, created_at) VALUES (?, ?, ?, ?, ?)',
+                  (phone, user_data['city'], message, media_url or '', datetime.now().isoformat()))
+        db.commit()
+        
+        msg_data = get_custom_message('news_thank')
+        send_whatsapp_message(phone, msg_data['message'])
+        update_user_step(phone, 'menu')
+    
+    # AI Chat
+    elif current_step == 'ai_chat':
+        if not check_session_expired(phone):
+            ai_response = get_gemini_response(message, phone)
+            send_whatsapp_message(phone, ai_response)
+            update_user_step(phone, 'ai_chat')
+        else:
+            msg_data = get_custom_message('session_expired')
+            send_whatsapp_message(phone, msg_data['message'])
+            update_user_step(phone, 'welcome')
+    
+    # Other queries
+    elif current_step == 'other':
+        send_whatsapp_message(phone, "Thank you for your message. Our team will review it.\n\n*NNC News - AYZAD Private Limited*")
+        update_user_step(phone, 'menu')
+    
+    db.close()
+
+# Routes
+@app.route('/webhook', methods=['GET', 'POST'])
+def webhook():
+    """WhatsApp webhook endpoint"""
+    if request.method == 'GET':
+        # Verification
+        mode = request.args.get('hub.mode')
+        token = request.args.get('hub.verify_token')
+        challenge = request.args.get('hub.challenge')
+        
+        if mode == 'subscribe' and token == VERIFY_TOKEN:
+            return challenge, 200
+        return 'Forbidden', 403
+    
+    elif request.method == 'POST':
+        # Handle incoming messages
+        data = request.get_json()
+        
+        try:
+            entry = data['entry'][0]
+            changes = entry['changes'][0]
+            value = changes['value']
+            
+            if 'messages' in value:
+                message = value['messages'][0]
+                phone = message['from']
+                
+                # Get message content
+                msg_text = ''
+                media_url = None
+                
+                if message['type'] == 'text':
+                    msg_text = message['text']['body']
+                elif message['type'] in ['image', 'video', 'document']:
+                    media_url = message[message['type']].get('id')
+                    msg_text = message[message['type']].get('caption', '')
+                
+                # Handle the message
+                handle_message(phone, msg_text, media_url)
+        
+        except Exception as e:
+            print(f"Error processing webhook: {e}")
+        
+        return 'OK', 200
+
+@app.route('/admin/login', methods=['GET', 'POST'])
+def admin_login():
+    """Admin login page"""
+    if request.method == 'POST':
+        password = request.form.get('password')
+        if password == ADMIN_PASSWORD:
+            session['admin_logged_in'] = True
+            flash('Login successful!', 'success')
+            return redirect(url_for('admin_dashboard'))
+        else:
+            flash('Invalid password', 'error')
+    
+    return render_template_string('''
     <!DOCTYPE html>
-    <html lang="hi">
+    <html>
     <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>NNC News Admin Dashboard</title>
+        <title>NNC News Admin Login</title>
         <style>
-            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-            body {{ font-family: 'Segoe UI', Tahoma, Geneva; background: #f5f5f5; }}
-            .container {{ display: flex; min-height: 100vh; }}
-            .sidebar {{ width: 250px; background: #2c3e50; color: white; padding: 20px; overflow-y: auto; }}
-            .sidebar h2 {{ margin-bottom: 30px; font-size: 18px; }}
-            .nav-item {{ padding: 12px; cursor: pointer; border-radius: 5px; margin-bottom: 8px; }}
-            .nav-item:hover {{ background: rgba(255,255,255,0.1); }}
-            .nav-item.active {{ background: #667eea; }}
-            .main {{ flex: 1; padding: 30px; }}
-            .header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 30px; }}
-            .header h1 {{ color: #2c3e50; }}
-            .logout-btn {{ padding: 8px 16px; background: #e74c3c; color: white; border: none; border-radius: 5px; cursor: pointer; }}
-            .stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 20px; margin-bottom: 30px; }}
-            .stat-card {{ background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }}
-            .stat-card h3 {{ color: #666; font-size: 12px; text-transform: uppercase; margin-bottom: 10px; }}
-            .stat-card .number {{ font-size: 32px; font-weight: bold; color: #667eea; }}
-            .section {{ display: none; }}
-            .section.active {{ display: block; }}
-            .section h2 {{ margin-bottom: 20px; color: #2c3e50; }}
-            table {{ width: 100%; border-collapse: collapse; background: white; border-radius: 10px; overflow: hidden; }}
-            th, td {{ padding: 12px; text-align: left; border-bottom: 1px solid #ddd; }}
-            th {{ background: #f8f9fa; font-weight: 600; }}
-            .btn {{ padding: 6px 12px; border: none; border-radius: 5px; cursor: pointer; margin: 2px; }}
-            .btn-edit {{ background: #3498db; color: white; }}
-            .btn-delete {{ background: #e74c3c; color: white; }}
-            .form-group {{ margin-bottom: 20px; }}
-            label {{ display: block; margin-bottom: 5px; font-weight: 600; color: #333; }}
-            input, textarea, select {{ width: 100%; padding: 10px; border: 1px solid #ddd; border-radius: 5px; font-family: inherit; }}
-            textarea {{ resize: vertical; min-height: 100px; }}
-            .btn-submit {{ background: #667eea; color: white; cursor: pointer; width: auto; }}
-            .btn-submit:hover {{ background: #764ba2; }}
+            body { font-family: Arial, sans-serif; background: #f0f0f0; padding: 20px; }
+            .container { max-width: 400px; margin: 100px auto; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+            h2 { color: #333; text-align: center; }
+            input { width: 100%; padding: 10px; margin: 10px 0; border: 1px solid #ddd; border-radius: 5px; }
+            button { width: 100%; padding: 12px; background: #007bff; color: white; border: none; border-radius: 5px; cursor: pointer; font-size: 16px; }
+            button:hover { background: #0056b3; }
+            .alert { padding: 10px; margin: 10px 0; border-radius: 5px; }
+            .success { background: #d4edda; color: #155724; }
+            .error { background: #f8d7da; color: #721c24; }
         </style>
     </head>
     <body>
         <div class="container">
-            <div class="sidebar">
-                <h2>🎯 NNC Admin</h2>
-                <div class="nav-item active" onclick="showSection('dashboard')">📊 डैशबोर्ड</div>
-                <div class="nav-item" onclick="showSection('messages')">💬 मैसेज टेम्पलेट</div>
-                <div class="nav-item" onclick="showSection('employees')">👥 कर्मचारी प्रबंधन</div>
-                <div class="nav-item" onclick="showSection('config')">⚙️ कॉन्फ़िगरेशन</div>
-                <div class="nav-item" onclick="showSection('complaints')">📋 शिकायतें</div>
-                <div class="nav-item" onclick="showSection('livechat')">💬 लाइव चैट</div>
-                <div class="nav-item" onclick="logout()">🚪 लॉग आउट</div>
-            </div>
-            
-            <div class="main">
-                <div class="header">
-                    <h1>🎯 NNC News Admin Panel</h1>
-                    <button class="logout-btn" onclick="logout()">लॉग आउट</button>
-                </div>
-                
-                <!-- Dashboard Section -->
-                <div class="section active" id="dashboard">
-                    <h2>📊 डैशबोर्ड</h2>
-                    <div class="stats">
-                        <div class="stat-card">
-                            <h3>कुल यूजर्स</h3>
-                            <div class="number">{stats['total_users']}</div>
-                        </div>
-                        <div class="stat-card">
-                            <h3>कुल शिकायतें</h3>
-                            <div class="number">{stats['total_complaints']}</div>
-                        </div>
-                        <div class="stat-card">
-                            <h3>लंबित शिकायतें</h3>
-                            <div class="number">{stats['pending_complaints']}</div>
-                        </div>
-                        <div class="stat-card">
-                            <h3>कर्मचारी</h3>
-                            <div class="number">{stats['total_employees']}</div>
-                        </div>
-                    </div>
-                </div>
-                
-                <!-- Messages Section -->
-                <div class="section" id="messages">
-                    <h2>💬 मैसेज टेम्पलेट्स</h2>
-                    <div id="messagesContainer">लोड हो रहा है...</div>
-                </div>
-                
-                <!-- Employees Section -->
-                <div class="section" id="employees">
-                    <h2>👥 कर्मचारी प्रबंधन</h2>
-                    <div class="form-group">
-                        <label>फोन नंबर (92xxxxxxxxxx फॉर्मेट):</label>
-                        <input type="text" id="empPhone" placeholder="923001234567">
-                        <label>नाम:</label>
-                        <input type="text" id="empName" placeholder="कर्मचारी का नाम">
-                        <button class="btn btn-submit" onclick="addEmployee()">➕ जोड़ें</button>
-                    </div>
-                    <table>
-                        <tr><th>नाम</th><th>फोन नंबर</th><th>क्रिया</th></tr>
-                        <tbody id="employeesList">लोड हो रहा है...</tbody>
-                    </table>
-                </div>
-                
-                <!-- Configuration Section -->
-                <div class="section" id="config">
-                    <h2>⚙️ कॉन्फ़िगरेशन</h2>
-                    <div class="form-group">
-                        <label>Gemini API की:</label>
-                        <input type="password" id="geminiKey" placeholder="आपकी Gemini API की">
-                        <label>Gemini सक्षम करें:</label>
-                        <input type="checkbox" id="geminiEnabled"> ✓
-                        <button class="btn btn-submit" onclick="saveConfig()">💾 सेव करें</button>
-                    </div>
-                </div>
-                
-                <!-- Complaints Section -->
-                <div class="section" id="complaints">
-                    <h2>📋 शिकायतें</h2>
-                    <table>
-                        <tr><th>फोन</th><th>श्रेणी</th><th>संदेश</th><th>स्थिति</th><th>क्रिया</th></tr>
-                        <tbody id="complaintsList">लोड हो रहा है...</tbody>
-                    </table>
-                </div>
-                
-                <!-- Live Chat Section -->
-                <div class="section" id="livechat">
-                    <h2>💬 लाइव चैट</h2>
-                    <div id="liveChats">लोड हो रहा है...</div>
-                </div>
-            </div>
+            <h2>NNC News Bot Admin</h2>
+            <p style="text-align: center; color: #666;">AYZAD Private Limited</p>
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                    {% for category, message in messages %}
+                        <div class="alert {{ category }}">{{ message }}</div>
+                    {% endfor %}
+                {% endif %}
+            {% endwith %}
+            <form method="POST">
+                <input type="password" name="password" placeholder="Enter admin password" required>
+                <button type="submit">Login</button>
+            </form>
         </div>
-        
-        <script>
-            function showSection(id) {{
-                document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
-                document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
-                document.getElementById(id).classList.add('active');
-                event.target.classList.add('active');
-                
-                if (id === 'messages') loadMessages();
-                if (id === 'employees') loadEmployees();
-                if (id === 'complaints') loadComplaints();
-                if (id === 'livechat') loadLiveChats();
-                if (id === 'config') loadConfig();
-            }}
-            
-            function logout() {{
-                fetch('/admin/logout', {{ method: 'POST' }});
-                window.location.href = '/admin';
-            }}
-            
-            function loadMessages() {{
-                // Implement message loading
-                document.getElementById('messagesContainer').innerHTML = '<p>💬 मैसेज प्रबंधन सिस्टम</p>';
-            }}
-            
-            function loadEmployees() {{
-                fetch('/admin/api/employees')
-                    .then(r => r.json())
-                    .then(data => {{
-                        let html = '';
-                        data.forEach(emp => {{
-                            html += `<tr><td>${{emp.name}}</td><td>${{emp.phone_number}}</td><td><button class="btn btn-delete" onclick="deleteEmployee(${{emp.id}})">🗑️</button></td></tr>`;
-                        }});
-                        document.getElementById('employeesList').innerHTML = html;
-                    }});
-            }}
-            
-            function addEmployee() {{
-                const phone = document.getElementById('empPhone').value;
-                const name = document.getElementById('empName').value;
-                
-                fetch('/admin/api/employees', {{
-                    method: 'POST',
-                    headers: {{'Content-Type': 'application/json'}},
-                    body: JSON.stringify({{phone_number: phone, name: name}})
-                }}).then(() => {{
-                    loadEmployees();
-                    document.getElementById('empPhone').value = '';
-                    document.getElementById('empName').value = '';
-                }});
-            }}
-            
-            function deleteEmployee(id) {{
-                fetch(`/admin/api/employees/${{id}}`, {{method: 'DELETE'}}).then(() => loadEmployees());
-            }}
-            
-            function loadComplaints() {{
-                fetch('/admin/api/complaints')
-                    .then(r => r.json())
-                    .then(data => {{
-                        let html = '';
-                        data.forEach(c => {{
-                            html += `<tr><td>${{c.phone_number}}</td><td>${{c.category}}</td><td>${{c.message.substring(0, 30)}}...</td><td>${{c.status}}</td><td><button class="btn btn-edit" onclick="updateComplaint(${{c.id}})">📝</button></td></tr>`;
-                        }});
-                        document.getElementById('complaintsList').innerHTML = html;
-                    }});
-            }}
-            
-            function loadConfig() {{
-                fetch('/admin/api/config')
-                    .then(r => r.json())
-                    .then(data => {{
-                        document.getElementById('geminiKey').value = data.gemini_key || '';
-                        document.getElementById('geminiEnabled').checked = data.gemini_enabled === 'true';
-                    }});
-            }}
-            
-            function saveConfig() {{
-                const geminiKey = document.getElementById('geminiKey').value;
-                const geminiEnabled = document.getElementById('geminiEnabled').checked;
-                
-                fetch('/admin/api/config', {{
-                    method: 'POST',
-                    headers: {{'Content-Type': 'application/json'}},
-                    body: JSON.stringify({{
-                        gemini_key: geminiKey,
-                        gemini_enabled: geminiEnabled ? 'true' : 'false'
-                    }})
-                }}).then(() => alert('✅ सेव हो गया!'));
-            }}
-            
-            function loadLiveChats() {{
-                document.getElementById('liveChats').innerHTML = '<p>🔄 लाइव चैट्स लोड हो रहे हैं...</p>';
-            }}
-        </script>
     </body>
     </html>
-    '''
-    
-    return render_template_string(html)
+    ''')
 
-@app.route('/admin/api/employees', methods=['GET', 'POST'])
+@app.route('/admin')
+@login_required
+def admin_dashboard():
+    """Admin dashboard"""
+    db = get_db()
+    
+    stats = {
+        'total_users': db.execute('SELECT COUNT(*) as count FROM users').fetchone()['count'],
+        'total_complaints': db.execute('SELECT COUNT(*) as count FROM news_complaints').fetchone()['count'],
+        'total_employees': db.execute('SELECT COUNT(*) as count FROM employees').fetchone()['count'],
+        'total_donations': db.execute('SELECT COUNT(*) as count FROM donations').fetchone()['count'],
+    }
+    
+    recent_complaints = db.execute('SELECT * FROM news_complaints ORDER BY created_at DESC LIMIT 10').fetchall()
+    employees = db.execute('SELECT * FROM employees ORDER BY added_at DESC').fetchall()
+    
+    db.close()
+    
+    return render_template_string('''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>NNC News Admin Dashboard</title>
+        <style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { font-family: Arial, sans-serif; background: #f5f5f5; }
+            .header { background: #007bff; color: white; padding: 20px; text-align: center; }
+            .nav { background: #0056b3; padding: 10px; }
+            .nav a { color: white; padding: 10px 20px; text-decoration: none; display: inline-block; }
+            .nav a:hover { background: #004494; }
+            .container { max-width: 1200px; margin: 20px auto; padding: 20px; }
+            .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px; margin-bottom: 30px; }
+            .stat-card { background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }
+            .stat-card h3 { color: #666; font-size: 14px; margin-bottom: 10px; }
+            .stat-card .number { font-size: 36px; color: #007bff; font-weight: bold; }
+            .section { background: white; padding: 20px; border-radius: 10px; margin-bottom: 20px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }
+            table { width: 100%; border-collapse: collapse; }
+            th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; }
+            th { background: #f8f9fa; font-weight: bold; }
+            .btn { padding: 8px 16px; background: #007bff; color: white; text-decoration: none; border-radius: 5px; display: inline-block; margin: 5px; border: none; cursor: pointer; }
+            .btn:hover { background: #0056b3; }
+            .btn-danger { background: #dc3545; }
+            .btn-danger:hover { background: #c82333; }
+            .logout { float: right; background: #dc3545; }
+        </style>
+    </head>
+    <body>
+        <div class="header">
+            <h1>NNC News Bot Admin Dashboard</h1>
+            <p>AYZAD Private Limited</p>
+        </div>
+        <div class="nav">
+            <a href="{{ url_for('admin_dashboard') }}">Dashboard</a>
+            <a href="{{ url_for('admin_messages') }}">Messages</a>
+            <a href="{{ url_for('admin_employees') }}">Employees</a>
+            <a href="{{ url_for('admin_bank_details') }}">Bank Details</a>
+            <a href="{{ url_for('admin_bulk_message') }}">Bulk Messaging</a>
+            <a href="{{ url_for('admin_logout') }}" class="logout">Logout</a>
+        </div>
+        <div class="container">
+            <div class="stats">
+                <div class="stat-card">
+                    <h3>Total Users</h3>
+                    <div class="number">{{ stats.total_users }}</div>
+                </div>
+                <div class="stat-card">
+                    <h3>News/Complaints</h3>
+                    <div class="number">{{ stats.total_complaints }}</div>
+                </div>
+                <div class="stat-card">
+                    <h3>Employees</h3>
+                    <div class="number">{{ stats.total_employees }}</div>
+                </div>
+                <div class="stat-card">
+                    <h3>Donations</h3>
+                    <div class="number">{{ stats.total_donations }}</div>
+                </div>
+            </div>
+            
+            <div class="section">
+                <h2>Recent News/Complaints</h2>
+                <table>
+                    <tr>
+                        <th>Phone</th>
+                        <th>Description</th>
+                        <th>Category</th>
+                        <th>Date</th>
+                    </tr>
+                    {% for complaint in recent_complaints %}
+                    <tr>
+                        <td>{{ complaint.phone }}</td>
+                        <td>{{ complaint.description[:50] }}...</td>
+                        <td>{{ complaint.category }}</td>
+                        <td>{{ complaint.created_at[:10] }}</td>
+                    </tr>
+                    {% endfor %}
+                </table>
+            </div>
+            
+            <div class="section">
+                <h2>Employees</h2>
+                <table>
+                    <tr>
+                        <th>Phone</th>
+                        <th>Name</th>
+                        <th>Added</th>
+                    </tr>
+                    {% for emp in employees %}
+                    <tr>
+                        <td>{{ emp.phone }}</td>
+                        <td>{{ emp.name }}</td>
+                        <td>{{ emp.added_at[:10] }}</td>
+                    </tr>
+                    {% endfor %}
+                </table>
+            </div>
+        </div>
+    </body>
+    </html>
+    ''', stats=stats, recent_complaints=recent_complaints, employees=employees)
+
+@app.route('/admin/messages', methods=['GET', 'POST'])
+@login_required
+def admin_messages():
+    """Manage custom messages"""
+    db = get_db()
+    
+    if request.method == 'POST':
+        step = request.form.get('step')
+        message = request.form.get('message')
+        
+        db.execute('UPDATE custom_messages SET message = ? WHERE step = ?', (message, step))
+        db.commit()
+        flash('Message updated successfully!', 'success')
+        return redirect(url_for('admin_messages'))
+    
+    messages = db.execute('SELECT * FROM custom_messages ORDER BY step').fetchall()
+    db.close()
+    
+    return render_template_string('''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Manage Messages</title>
+        <style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { font-family: Arial, sans-serif; background: #f5f5f5; }
+            .header { background: #007bff; color: white; padding: 20px; text-align: center; }
+            .nav { background: #0056b3; padding: 10px; }
+            .nav a { color: white; padding: 10px 20px; text-decoration: none; display: inline-block; }
+            .nav a:hover { background: #004494; }
+            .container { max-width: 1200px; margin: 20px auto; padding: 20px; }
+            .section { background: white; padding: 20px; border-radius: 10px; margin-bottom: 20px; }
+            .message-item { border: 1px solid #ddd; padding: 15px; margin: 10px 0; border-radius: 5px; }
+            textarea { width: 100%; padding: 10px; margin: 10px 0; border: 1px solid #ddd; border-radius: 5px; min-height: 100px; }
+            .btn { padding: 10px 20px; background: #007bff; color: white; border: none; border-radius: 5px; cursor: pointer; }
+            .btn:hover { background: #0056b3; }
+            .alert { padding: 10px; margin: 10px 0; border-radius: 5px; }
+            .success { background: #d4edda; color: #155724; }
+        </style>
+    </head>
+    <body>
+        <div class="header">
+            <h1>Manage Custom Messages</h1>
+        </div>
+        <div class="nav">
+            <a href="{{ url_for('admin_dashboard') }}">Dashboard</a>
+            <a href="{{ url_for('admin_messages') }}">Messages</a>
+            <a href="{{ url_for('admin_employees') }}">Employees</a>
+            <a href="{{ url_for('admin_bank_details') }}">Bank Details</a>
+            <a href="{{ url_for('admin_bulk_message') }}">Bulk Messaging</a>
+        </div>
+        <div class="container">
+            {% with messages_flash = get_flashed_messages(with_categories=true) %}
+                {% if messages_flash %}
+                    {% for category, message_flash in messages_flash %}
+                        <div class="alert {{ category }}">{{ message_flash }}</div>
+                    {% endfor %}
+                {% endif %}
+            {% endwith %}
+            
+            <div class="section">
+                <h2>Edit Messages</h2>
+                {% for msg in messages %}
+                <div class="message-item">
+                    <h3>{{ msg.step }}</h3>
+                    <form method="POST">
+                        <input type="hidden" name="step" value="{{ msg.step }}">
+                        <textarea name="message">{{ msg.message }}</textarea>
+                        <button type="submit" class="btn">Update</button>
+                    </form>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+    </body>
+    </html>
+    ''', messages=messages)
+
+@app.route('/admin/employees', methods=['GET', 'POST'])
 @login_required
 def admin_employees():
     """Manage employees"""
-    if request.method == 'GET':
-        employees = Employee.query.all()
-        return jsonify([{
-            'id': e.id,
-            'name': e.name,
-            'phone_number': e.phone_number
-        } for e in employees])
+    db = get_db()
     
-    data = request.get_json()
-    employee = Employee(
-        phone_number=data['phone_number'],
-        name=data['name']
-    )
-    db.session.add(employee)
-    db.session.commit()
-    
-    return jsonify({'status': 'ok'}), 201
-
-@app.route('/admin/api/employees/<int:emp_id>', methods=['DELETE'])
-@login_required
-def delete_employee(emp_id):
-    """Delete employee"""
-    employee = Employee.query.get(emp_id)
-    if employee:
-        db.session.delete(employee)
-        db.session.commit()
-    return jsonify({'status': 'ok'})
-
-@app.route('/admin/api/complaints', methods=['GET'])
-@login_required
-def admin_complaints():
-    """Get complaints"""
-    complaints = Complaint.query.all()
-    return jsonify([{
-        'id': c.id,
-        'phone_number': c.phone_number,
-        'message': c.message,
-        'category': c.category,
-        'status': c.status
-    } for c in complaints])
-
-@app.route('/admin/api/config', methods=['GET', 'POST'])
-@login_required
-def admin_config():
-    """Manage config"""
-    if request.method == 'GET':
-        gemini_key = BotConfig.query.filter_by(key='gemini_api_key').first()
-        gemini_enabled = BotConfig.query.filter_by(key='gemini_enabled').first()
+    if request.method == 'POST':
+        action = request.form.get('action')
         
-        return jsonify({
-            'gemini_key': gemini_key.value if gemini_key else '',
-            'gemini_enabled': gemini_enabled.value if gemini_enabled else 'false'
-        })
+        if action == 'add':
+            phone = request.form.get('phone')
+            name = request.form.get('name')
+            db.execute('INSERT OR REPLACE INTO employees (phone, name, added_at) VALUES (?, ?, ?)',
+                      (phone, name, datetime.now().isoformat()))
+            db.commit()
+            flash('Employee added successfully!', 'success')
+        
+        elif action == 'delete':
+            phone = request.form.get('phone')
+            db.execute('DELETE FROM employees WHERE phone = ?', (phone,))
+            db.commit()
+            flash('Employee deleted successfully!', 'success')
+        
+        return redirect(url_for('admin_employees'))
     
-    data = request.get_json()
+    employees = db.execute('SELECT * FROM employees ORDER BY added_at DESC').fetchall()
+    db.close()
     
-    # Update Gemini API key
-    key_config = BotConfig.query.filter_by(key='gemini_api_key').first()
-    if key_config:
-        key_config.value = data.get('gemini_key', '')
-    else:
-        key_config = BotConfig(key='gemini_api_key', value=data.get('gemini_key', ''))
-        db.session.add(key_config)
-    
-    # Update Gemini enabled
-    enabled_config = BotConfig.query.filter_by(key='gemini_enabled').first()
-    if enabled_config:
-        enabled_config.value = data.get('gemini_enabled', 'false')
-    else:
-        enabled_config = BotConfig(key='gemini_enabled', value=data.get('gemini_enabled', 'false'))
-        db.session.add(enabled_config)
-    
-    db.session.commit()
-    return jsonify({'status': 'ok'})
+    return render_template_string('''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Manage Employees</title>
+        <style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { font-family: Arial, sans-serif; background: #f5f5f5; }
+            .header { background: #007bff; color: white; padding: 20px; text-align: center; }
+            .nav { background: #0056b3; padding: 10px; }
+            .nav a { color: white; padding: 10px 20px; text-decoration: none; display: inline-block; }
+            .nav a:hover { background: #004494; }
+            .container { max-width: 1200px; margin: 20px auto; padding: 20px; }
+            .section { background: white; padding: 20px; border-radius: 10px; margin-bottom: 20px; }
+            input { padding: 10px; margin: 5px; border: 1px solid #ddd; border-radius: 5px; }
+            .btn { padding: 10px 20px; background: #007bff; color: white; border: none; border-radius: 5px; cursor: pointer; }
+            .btn:hover { background: #0056b3; }
+            .btn-danger { background: #dc3545; }
+            .btn-danger:hover { background: #c82333; }
+            table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+            th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; }
+            th { background: #f8f9fa; }
+            .alert { padding: 10px; margin: 10px 0; border-radius: 5px; }
+            .success { background: #d4edda; color: #155724; }
+        </style>
+    </head>
+    <body>
+        <div class="header">
+            <h1>Manage Employees</h1>
+        </div>
+        <div class="nav">
+            <a href="{{ url_for('admin_dashboard') }}">Dashboard</a>
+            <a href="{{ url_for('admin_messages') }}">Messages</a>
+            <a href="{{ url_for('admin_employees') }}">Employees</a>
+            <a href="{{ url_for('admin_bank_details') }}">Bank Details</a>
+            <a href="{{ url_for('admin_bulk_message') }}">Bulk Messaging</a>
+        </div>
+        <div class="container">
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                    {% for category, message in messages %}
+                        <div class="alert {{ category }}">{{ message }}</div>
+                    {% endfor %}
+                {% endif %}
+            {% endwith %}
+            
+            <div class="section">
+                <h2>Add New Employee</h2>
+                <form method="POST">
+                    <input type="hidden" name="action" value="add">
+                    <input type="text" name="phone" placeholder="Phone Number" required>
+                    <input type="text" name="name" placeholder="Name" required>
+                    <button type="submit" class="btn">Add Employee</button>
+                </form>
+            </div>
+            
+            <div class="section">
+                <h2>Current Employees</h2>
+                <table>
+                    <tr>
+                        <th>Phone</th>
+                        <th>Name</th>
+                        <th>Added</th>
+                        <th>Action</th>
+                    </tr>
+                    {% for emp in employees %}
+                    <tr>
+                        <td>{{ emp.phone }}</td>
+                        <td>{{ emp.name }}</td>
+                        <td>{{ emp.added_at[:10] }}</td>
+                        <td>
+                            <form method="POST" style="display: inline;">
+                                <input type="hidden" name="action" value="delete">
+                                <input type="hidden" name="phone" value="{{ emp.phone }}">
+                                <button type="submit" class="btn btn-danger" onclick="return confirm('Are you sure?')">Delete</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </table>
+            </div>
+        </div>
+    </body>
+    </html>
+    ''', employees=employees)
 
-@app.route('/admin/logout', methods=['POST'])
+@app.route('/admin/bank-details', methods=['GET', 'POST'])
+@login_required
+def admin_bank_details():
+    """Manage bank details"""
+    db = get_db()
+    
+    if request.method == 'POST':
+        country = request.form.get('country')
+        details = request.form.get('details')
+        
+        # Handle file upload for QR code
+        qr_path = None
+        if 'qr_code' in request.files:
+            file = request.files['qr_code']
+            if file and file.filename:
+                filename = secure_filename(f"{country}_qr_{file.filename}")
+                filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+                file.save(filepath)
+                qr_path = filepath
+        
+        # Check if entry exists
+        existing = db.execute('SELECT * FROM bank_details WHERE country = ?', (country,)).fetchone()
+        
+        if existing:
+            if qr_path:
+                db.execute('UPDATE bank_details SET details = ?, qr_path = ? WHERE country = ?',
+                          (details, qr_path, country))
+            else:
+                db.execute('UPDATE bank_details SET details = ? WHERE country = ?',
+                          (details, country))
+        else:
+            db.execute('INSERT INTO bank_details (country, details, qr_path) VALUES (?, ?, ?)',
+                      (country, details, qr_path))
+        
+        db.commit()
+        flash('Bank details updated successfully!', 'success')
+        return redirect(url_for('admin_bank_details'))
+    
+    pak_bank = db.execute('SELECT * FROM bank_details WHERE country = ?', ('Pakistan',)).fetchone()
+    us_bank = db.execute('SELECT * FROM bank_details WHERE country = ?', ('USA',)).fetchone()
+    db.close()
+    
+    return render_template_string('''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Bank Details</title>
+        <style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { font-family: Arial, sans-serif; background: #f5f5f5; }
+            .header { background: #007bff; color: white; padding: 20px; text-align: center; }
+            .nav { background: #0056b3; padding: 10px; }
+            .nav a { color: white; padding: 10px 20px; text-decoration: none; display: inline-block; }
+            .nav a:hover { background: #004494; }
+            .container { max-width: 1200px; margin: 20px auto; padding: 20px; }
+            .section { background: white; padding: 20px; border-radius: 10px; margin-bottom: 20px; }
+            textarea { width: 100%; padding: 10px; margin: 10px 0; border: 1px solid #ddd; border-radius: 5px; min-height: 150px; }
+            input[type="file"] { margin: 10px 0; }
+            .btn { padding: 10px 20px; background: #007bff; color: white; border: none; border-radius: 5px; cursor: pointer; }
+            .btn:hover { background: #0056b3; }
+            .alert { padding: 10px; margin: 10px 0; border-radius: 5px; }
+            .success { background: #d4edda; color: #155724; }
+        </style>
+    </head>
+    <body>
+        <div class="header">
+            <h1>Manage Bank Details</h1>
+        </div>
+        <div class="nav">
+            <a href="{{ url_for('admin_dashboard') }}">Dashboard</a>
+            <a href="{{ url_for('admin_messages') }}">Messages</a>
+            <a href="{{ url_for('admin_employees') }}">Employees</a>
+            <a href="{{ url_for('admin_bank_details') }}">Bank Details</a>
+            <a href="{{ url_for('admin_bulk_message') }}">Bulk Messaging</a>
+        </div>
+        <div class="container">
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                    {% for category, message in messages %}
+                        <div class="alert {{ category }}">{{ message }}</div>
+                    {% endfor %}
+                {% endif %}
+            {% endwith %}
+            
+            <div class="section">
+                <h2>Pakistani Bank Details</h2>
+                <form method="POST" enctype="multipart/form-data">
+                    <input type="hidden" name="country" value="Pakistan">
+                    <textarea name="details" placeholder="Enter bank details...">{{ pak_bank.details if pak_bank else '' }}</textarea>
+                    <input type="file" name="qr_code" accept="image/*">
+                    {% if pak_bank and pak_bank.qr_path %}
+                    <p>Current QR: {{ pak_bank.qr_path }}</p>
+                    {% endif %}
+                    <button type="submit" class="btn">Update Pakistani Details</button>
+                </form>
+            </div>
+            
+            <div class="section">
+                <h2>US Bank Details</h2>
+                <form method="POST" enctype="multipart/form-data">
+                    <input type="hidden" name="country" value="USA">
+                    <textarea name="details" placeholder="Enter bank details...">{{ us_bank.details if us_bank else '' }}</textarea>
+                    <input type="file" name="qr_code" accept="image/*">
+                    {% if us_bank and us_bank.qr_path %}
+                    <p>Current QR: {{ us_bank.qr_path }}</p>
+                    {% endif %}
+                    <button type="submit" class="btn">Update US Details</button>
+                </form>
+            </div>
+        </div>
+    </body>
+    </html>
+    ''', pak_bank=pak_bank, us_bank=us_bank)
+
+@app.route('/admin/bulk-message', methods=['GET', 'POST'])
+@login_required
+def admin_bulk_message():
+    """Send bulk messages with master code verification"""
+    db = get_db()
+    
+    if request.method == 'POST':
+        master_code = request.form.get('master_code')
+        
+        if master_code != MASTER_CODE:
+            flash('Invalid master code!', 'error')
+            return redirect(url_for('admin_bulk_message'))
+        
+        message = request.form.get('message')
+        phone_numbers = request.form.get('phone_numbers').split('\n')
+        
+        sent_count = 0
+        skipped_count = 0
+        
+        for phone in phone_numbers:
+            phone = phone.strip()
+            if not phone:
+                continue
+            
+            # Check if already sent in last 3 days
+            three_days_ago = (datetime.now() - timedelta(days=3)).isoformat()
+            existing = db.execute('SELECT * FROM bulk_history WHERE phone = ? AND sent_at > ?',
+                                (phone, three_days_ago)).fetchone()
+            
+            if existing:
+                skipped_count += 1
+                continue
+            
+            # Send message
+            result = send_whatsapp_message(phone, f"{message}\n\n*NNC News - AYZAD Private Limited*")
+            
+            if result:
+                db.execute('INSERT INTO bulk_history (phone, sent_at) VALUES (?, ?)',
+                          (phone, datetime.now().isoformat()))
+                sent_count += 1
+        
+        db.commit()
+        flash(f'Bulk message sent! Sent: {sent_count}, Skipped: {skipped_count}', 'success')
+        return redirect(url_for('admin_bulk_message'))
+    
+    # Get bulk history
+    history = db.execute('''SELECT phone, sent_at FROM bulk_history 
+                           WHERE sent_at > ? 
+                           ORDER BY sent_at DESC''',
+                        ((datetime.now() - timedelta(days=3)).isoformat(),)).fetchall()
+    db.close()
+    
+    return render_template_string('''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Bulk Messaging</title>
+        <style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { font-family: Arial, sans-serif; background: #f5f5f5; }
+            .header { background: #007bff; color: white; padding: 20px; text-align: center; }
+            .nav { background: #0056b3; padding: 10px; }
+            .nav a { color: white; padding: 10px 20px; text-decoration: none; display: inline-block; }
+            .nav a:hover { background: #004494; }
+            .container { max-width: 1200px; margin: 20px auto; padding: 20px; }
+            .section { background: white; padding: 20px; border-radius: 10px; margin-bottom: 20px; }
+            textarea { width: 100%; padding: 10px; margin: 10px 0; border: 1px solid #ddd; border-radius: 5px; min-height: 150px; }
+            input { width: 100%; padding: 10px; margin: 10px 0; border: 1px solid #ddd; border-radius: 5px; }
+            .btn { padding: 10px 20px; background: #007bff; color: white; border: none; border-radius: 5px; cursor: pointer; }
+            .btn:hover { background: #0056b3; }
+            .alert { padding: 10px; margin: 10px 0; border-radius: 5px; }
+            .success { background: #d4edda; color: #155724; }
+            .error { background: #f8d7da; color: #721c24; }
+            table { width: 100%; border-collapse: collapse; }
+            th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; }
+            th { background: #f8f9fa; }
+            .warning { background: #fff3cd; color: #856404; padding: 15px; border-radius: 5px; margin: 10px 0; }
+        </style>
+    </head>
+    <body>
+        <div class="header">
+            <h1>Bulk Messaging</h1>
+        </div>
+        <div class="nav">
+            <a href="{{ url_for('admin_dashboard') }}">Dashboard</a>
+            <a href="{{ url_for('admin_messages') }}">Messages</a>
+            <a href="{{ url_for('admin_employees') }}">Employees</a>
+            <a href="{{ url_for('admin_bank_details') }}">Bank Details</a>
+            <a href="{{ url_for('admin_bulk_message') }}">Bulk Messaging</a>
+        </div>
+        <div class="container">
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                    {% for category, message in messages %}
+                        <div class="alert {{ category }}">{{ message }}</div>
+                    {% endfor %}
+                {% endif %}
+            {% endwith %}
+            
+            <div class="warning">
+                <strong>⚠️ Important:</strong> Master code required. Numbers will be blocked from receiving duplicate messages for 3 days.
+            </div>
+            
+            <div class="section">
+                <h2>Send Bulk Message</h2>
+                <form method="POST">
+                    <input type="password" name="master_code" placeholder="Enter Master Code" required>
+                    <textarea name="message" placeholder="Enter your message..." required></textarea>
+                    <textarea name="phone_numbers" placeholder="Enter phone numbers (one per line)" required></textarea>
+                    <button type="submit" class="btn" onclick="return confirm('Are you sure you want to send this bulk message?')">Send Bulk Message</button>
+                </form>
+            </div>
+            
+            <div class="section">
+                <h2>Recently Messaged (Last 3 Days)</h2>
+                <p>These numbers will be skipped in bulk messaging:</p>
+                <table>
+                    <tr>
+                        <th>Phone</th>
+                        <th>Sent At</th>
+                    </tr>
+                    {% for h in history %}
+                    <tr>
+                        <td>{{ h.phone }}</td>
+                        <td>{{ h.sent_at }}</td>
+                    </tr>
+                    {% endfor %}
+                </table>
+            </div>
+        </div>
+    </body>
+    </html>
+    ''', history=history)
+
+@app.route('/admin/logout')
 def admin_logout():
-    """Logout"""
-    session.clear()
-    return jsonify({'status': 'ok'})
+    """Logout admin"""
+    session.pop('admin_logged_in', None)
+    flash('Logged out successfully', 'success')
+    return redirect(url_for('admin_login'))
 
-# ============================================================================
-# HELPER ROUTES
-# ============================================================================
+@app.route('/')
+def index():
+    """Home page"""
+    return '''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>NNC News Bot</title>
+        <style>
+            body { font-family: Arial, sans-serif; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); 
+                   min-height: 100vh; display: flex; align-items: center; justify-content: center; margin: 0; }
+            .container { text-align: center; color: white; padding: 40px; }
+            h1 { font-size: 48px; margin-bottom: 20px; }
+            p { font-size: 20px; margin: 10px 0; }
+            .btn { display: inline-block; padding: 15px 30px; background: white; color: #667eea; 
+                   text-decoration: none; border-radius: 25px; margin-top: 20px; font-weight: bold; }
+            .btn:hover { background: #f0f0f0; }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h1>🤖 NNC News Bot</h1>
+            <p>AYZAD Private Limited</p>
+            <p>WhatsApp Business API Bot</p>
+            <a href="/admin" class="btn">Admin Panel</a>
+        </div>
+    </body>
+    </html>
+    '''
 
-@app.route('/', methods=['GET'])
-def health_check():
-    """Health check for Render"""
-    return jsonify({
-        'status': 'ok',
-        'bot': 'NNC News Bot',
-        'company': 'AYZAD Private Limited',
-        'webhook': '/webhook'
-    }), 200
-
-@app.route('/admin/backup', methods=['GET'])
-@login_required
-def backup_database():
-    """Database backup"""
-    try:
-        import sqlite3
-        conn = sqlite3.connect(app.config['SQLALCHEMY_DATABASE_URI'].replace('sqlite:///', ''))
-        
-        # Create backup
-        backup_conn = sqlite3.connect(':memory:')
-        conn.backup(backup_conn)
-        
-        return jsonify({
-            'status': 'success',
-            'message': 'Backup created',
-            'timestamp': datetime.utcnow().isoformat()
-        })
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
-
-# ============================================================================
-# ERROR HANDLERS
-# ============================================================================
-
-@app.errorhandler(404)
-def not_found(e):
-    return jsonify({'error': 'Not found'}), 404
-
-@app.errorhandler(500)
-def server_error(e):
-    logger.error(f"Server error: {e}")
-    return jsonify({'error': 'Server error'}), 500
-
-# ============================================================================
-# MAIN
-# ============================================================================
+@app.route('/health')
+def health():
+    """Health check endpoint"""
+    return jsonify({'status': 'healthy', 'timestamp': datetime.now().isoformat()})
 
 if __name__ == '__main__':
-    with app.app_context():
-        init_db()
-    
-    port = int(os.getenv('PORT', 5000))
-    app.run(
-        host='0.0.0.0',
-        port=port,
-        debug=os.getenv('ENV') == 'development'
-    )
+    port = int(os.environ.get('PORT', 5000))
+    app.run(host='0.0.0.0', port=port, debug=False)
